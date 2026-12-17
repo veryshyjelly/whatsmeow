@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
@@ -57,4 +58,46 @@ func TestRestoreBufferedDistribution(t *testing.T) {
 	if restore() == nil || s.writes != 1 {
 		t.Fatal("existing session overwritten")
 	}
+
+	env.Info.ID = "mixed"
+	secrets := &secretFixture{}
+	d := &store.Device{SenderKeys: s, MsgSecrets: secrets}
+	m.MessageContextInfo = &waE2E.MessageContextInfo{MessageSecret: bytes.Repeat([]byte{4}, 32)}
+	m.Conversation = proto.String("text")
+	finish := func() error { return FinishBufferedGroupText(t.Context(), d, env, m) }
+	if txt := BufferedGroupText(env, m); txt == nil || txt.GetConversation() != "text" || txt.SenderKeyDistributionMessage != nil || m.SenderKeyDistributionMessage == nil {
+		t.Fatal("wrong projection")
+	}
+	m.ProtocolMessage = &waE2E.ProtocolMessage{}
+	if finish() == nil {
+		t.Fatal("protocol accepted")
+	}
+	m.ProtocolMessage = nil
+	wire[7] ^= 1
+	if finish() == nil || secrets.writes != 0 {
+		t.Fatal("different chain accepted")
+	}
+	wire[7] ^= 1
+	if finish() != nil || finish() != nil || secrets.writes != 1 || s.writes != 1 {
+		t.Fatal("not idempotent")
+	}
+	m.MessageContextInfo.MessageSecret[0]++
+	if finish() == nil || secrets.writes != 1 {
+		t.Fatal("conflicting secret accepted")
+	}
+}
+
+type secretFixture struct {
+	store.MsgSecretStore
+	secret []byte
+	writes int
+}
+
+func (s *secretFixture) GetMessageSecret(context.Context, types.JID, types.JID, types.MessageID) ([]byte, types.JID, error) {
+	return s.secret, types.EmptyJID, nil
+}
+func (s *secretFixture) PutMessageSecret(_ context.Context, _, _ types.JID, _ types.MessageID, b []byte) error {
+	s.writes++
+	s.secret = bytes.Clone(b)
+	return nil
 }
